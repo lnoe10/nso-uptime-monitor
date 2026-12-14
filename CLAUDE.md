@@ -6,9 +6,9 @@ Monitors availability of 198 National Statistical Office (NSO) websites worldwid
 ## Architecture
 
 ### Three-Pass Checking System
-1. **Fetch checker** (`src/checker.js`) — runs hourly at minute 0, checks all 198 sites via HTTP fetch
-2. **Playwright browser fallback** (`src/browser-check.js`) — immediately after fetch pass, re-checks 15 bot-protected sites using headless Chromium
-3. **UptimeRobot sync** (`src/uptimerobot-sync.js`) — runs at minute 30, syncs results for 2 sites that block all datacenter IPs
+1. **Fetch checker** (`src/checker.js`, single-site logic in `src/site-check.js`): runs hourly at minute 0. One GET per site (no HEAD), 20 sites at a time, one retry on network errors, timeouts and 5xx. After a 2 minute pause, every site that failed is checked again; up on either pass counts as up.
+2. **Playwright browser fallback** (`src/browser-check.js`): every site still down after the recheck gets one try in headless Chromium (4 at a time). The browser can only turn a down into an up.
+3. **UptimeRobot sync** (`src/uptimerobot-sync.js`): runs at minute 30, syncs results for sites that block GitHub's datacenter IPs
 
 ### Frontend
 - React dashboard (`dashboard/src/App.jsx`)
@@ -18,8 +18,9 @@ Monitors availability of 198 National Statistical Office (NSO) websites worldwid
 ## Key Files
 | File | Purpose |
 |------|---------|
-| `src/checker.js` | Main fetch checker, orchestrates all passes |
-| `src/browser-check.js` | Playwright browser fallback module |
+| `src/checker.js` | Orchestrates all passes, writes to Supabase |
+| `src/site-check.js` | Single-site GET check, up/down rule, SSL bypass list |
+| `src/browser-check.js` | Playwright browser fallback for sites still down |
 | `src/uptimerobot-sync.js` | UptimeRobot API sync |
 | `dashboard/src/App.jsx` | React frontend |
 | `.github/workflows/uptime-check.yml` | Hourly check workflow (includes Playwright Chromium install + cache) |
@@ -37,33 +38,29 @@ Credentials are in Supabase dashboard under **Settings → API**. You can also s
 > **Warning:** The import upserts on `url` after stripping trailing slashes. If you change a URL in the CSV, the old URL row remains in Supabase and must be manually deleted via SQL. Changing a URL without cleaning up the old row creates a duplicate, which will cause the dashboard to show stale history for the old URL alongside the new one. Country names/metadata changes (no URL change) update automatically.
 
 ## Important Invariants
-- **When adding a site to browser check**: also remove it from `MONITOR_NAME_TO_COUNTRY_CODE` in `uptimerobot-sync.js` — otherwise UptimeRobot sync overwrites browser check results at :30
+- **Up/down rule** (`isUpStatus` in `src/site-check.js`, used by fetch and browser alike): 2xx, 3xx, 401, 403, 429 and a Cloudflare challenge count as up. Everything else, and any network error, is down.
+- **A site should have one source**: if it is in `MONITOR_NAME_TO_COUNTRY_CODE` in `uptimerobot-sync.js`, its hostname should be in `UPTIMEROBOT_ONLY_HOSTS`, otherwise the two jobs overwrite each other's results
 - **When adding a site to UptimeRobot-only**: also add its hostname to `UPTIMEROBOT_ONLY_HOSTS` in `checker.js` — prevents fetch checker from overwriting UptimeRobot results at :00
 - **`package-lock.json` must be committed** when changing dependencies — `npm ci` in CI requires it to be in sync
 - **`gh` CLI is not installed locally** — workflow triggers must be done via GitHub UI
 
-## Current Browser Check Sites (21 sites)
-In `src/browser-check.js` → `BROWSER_CHECK_HOSTS`:
-- Bosnia (`bhas.gov.ba`), Portugal (`www.ine.pt`), Guyana (`statisticsguyana.gov.gy`)
-- Armenia (`www.armstat.am`), Kosovo (`ask.rks-gov.net`), Kuwait (`www.csb.gov.kw`)
-- Rwanda (`www.statistics.gov.rw`), Antigua & Barbuda (`statistics.gov.ag`)
-- Senegal (`www.ansd.sn`), Solomon Islands (`www.statistics.gov.sb`), Vanuatu (`vbos.gov.vu`)
-- Bangladesh (`www.bbs.gov.bd`), Cook Islands (`stats.gov.ck`), Uganda (`www.ubos.org`)
-- Russia (`rosstat.gov.ru`) — also has SSL bypass in fetch checker
-- San Marino (`www.statistica.sm`)
-- Algeria (`www.ons.dz`), France (`www.insee.fr`), India (`www.mospi.gov.in`)
-- South Korea (`kostat.go.kr`), Malaysia (`www.dosm.gov.my`)
+## Browser Fallback
+There is no hand-maintained list: any site still down after the fetch pass and its recheck goes to the browser. Set `CHROMIUM_PATH` to use an already installed Chromium when testing locally.
+
+## Dry Runs
+`DRY_RUN=true node src/checker.js` (or the workflow's `dry_run` input) checks every site, including UptimeRobot-only ones, writes nothing to Supabase, and saves per-site results to `logs/results-*.json` (uploaded as the run artifact).
 
 ## UptimeRobot-Only Sites (skip DB insert in fetch checker)
 In `src/checker.js` → `UPTIMEROBOT_ONLY_HOSTS`:
 - **Romania** (`insse.ro`) — drops connections from all datacenter IPs; UptimeRobot also fails (likely HEAD vs GET issue — may be fixed by upgrading to UptimeRobot paid plan to enable GET monitoring); has a database note
+- **France** (`www.insee.fr`), **India** (`www.mospi.gov.in`), **Niue** (`niuestatistics.nu`): block GitHub Actions IPs
 
 ## Sites That Block All External Monitoring
 These are confirmed up in a real browser but unreachable from all datacenter IPs including UptimeRobot. They show as down in the dashboard with a database note explaining why:
 - **Angola** (`www.ine.gov.ao`) — 405 error on UptimeRobot (HEAD not supported), also fails browser check from GitHub Actions IPs. May be fixable with UptimeRobot paid GET monitoring.
 
 ## SSL Bypass Sites
-In `src/checker.js` → `SSL_BYPASS_HOSTS` (fetch checker uses `rejectUnauthorized: false`):
+In `src/site-check.js` → `SSL_BYPASS_HOSTS` (fetch checker uses `rejectUnauthorized: false`):
 Afghanistan, Kenya, Liberia, Mongolia, Mozambique, Russia, Vietnam
 
 Browser check also uses `ignoreHTTPSErrors: true` so SSL issues don't affect browser-checked sites.
@@ -72,8 +69,8 @@ Browser check also uses `ignoreHTTPSErrors: true` so SSL issues don't affect bro
 Iran and others — confirmed actually down, not a monitoring configuration issue.
 
 ## Testing
-- `npm test` — runs Jest test suite (51 tests)
-- Playwright mocked with `{ virtual: true }` in tests since browser binary not installed locally
+- `npm test`: runs Jest test suite (72 tests); `tests/site-check.test.js` and `tests/pipeline.test.js` run against a local HTTP server
+- Playwright is replaced by a fake with `{ virtual: true }` in tests, so no browser is needed
 - Tests live in `tests/` directory
 
 ## Workflow Timing

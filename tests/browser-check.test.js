@@ -1,85 +1,116 @@
 /**
- * Tests for browser-check module
+ * Tests for browser-check module, with a fake Playwright.
+ * { virtual: true } allows mocking playwright even where it isn't installed.
  */
 
-const { BROWSER_CHECK_HOSTS, needsBrowserCheck, recheckWithBrowser } = require('../src/browser-check');
+// Per-URL behavior of the fake browser: { status } or { error }
+let mockBehavior = {};
+let mockAvailable = true;
+let mockLaunches = 0;
+let mockClosedContexts = 0;
 
-// Mock Playwright so no real browser launches during tests.
-// { virtual: true } allows mocking modules that aren't installed.
-jest.mock('playwright', () => null, { virtual: true });
+jest.mock('playwright', () => ({
+  get chromium() {
+    if (!mockAvailable) throw new Error('not installed');
+    return {
+      launch: async () => {
+        mockLaunches++;
+        return {
+          newContext: async () => ({
+            newPage: async () => ({
+              goto: async (url) => {
+                const b = mockBehavior[url] || { status: 200 };
+                if (b.error) throw new Error(b.error);
+                return { status: () => b.status, headers: () => b.headers || {} };
+              },
+              title: async () => 'Test page',
+            }),
+            close: async () => { mockClosedContexts++; },
+          }),
+          close: async () => {},
+        };
+      },
+    };
+  },
+}), { virtual: true });
 
-describe('BROWSER_CHECK_HOSTS', () => {
-  test('is a Set', () => {
-    expect(BROWSER_CHECK_HOSTS).toBeInstanceOf(Set);
-  });
+const { recheckWithBrowser } = require('../src/browser-check');
 
-  test('contains only lowercase hostnames', () => {
-    for (const host of BROWSER_CHECK_HOSTS) {
-      expect(host).toBe(host.toLowerCase());
-      expect(host).not.toContain('://');
-      expect(host).not.toContain('/');
-    }
-  });
+const sites = [
+  { id: 1, url: 'https://up.example', country: 'Upland' },
+  { id: 2, url: 'https://blocked.example', country: 'Blockland' },
+  { id: 3, url: 'https://dead.example', country: 'Deadland' },
+  { id: 4, url: 'https://walled.example', country: 'Wall-land' },
+];
 
-  test('contains the expected hosts', () => {
-    expect(BROWSER_CHECK_HOSTS.has('bhas.gov.ba')).toBe(true);
-    expect(BROWSER_CHECK_HOSTS.has('www.ine.pt')).toBe(true);
-    expect(BROWSER_CHECK_HOSTS.has('statisticsguyana.gov.gy')).toBe(true);
-  });
+const row = (site_id, is_up, extra = {}) => ({
+  site_id, is_up, status_code: is_up ? 200 : null, response_time_ms: 100,
+  error_message: is_up ? null : 'fetch failed: ECONNRESET', check_type: 'scheduled', ...extra,
 });
 
-describe('needsBrowserCheck', () => {
-  test('returns true for known browser-check hosts', () => {
-    expect(needsBrowserCheck('https://bhas.gov.ba/')).toBe(true);
-    expect(needsBrowserCheck('https://www.ine.pt/some/path')).toBe(true);
-    expect(needsBrowserCheck('http://statisticsguyana.gov.gy')).toBe(true);
-  });
-
-  test('returns false for unknown hosts', () => {
-    expect(needsBrowserCheck('https://example.com')).toBe(false);
-    expect(needsBrowserCheck('https://www.google.com')).toBe(false);
-  });
-
-  test('returns false for invalid URLs', () => {
-    expect(needsBrowserCheck('')).toBe(false);
-    expect(needsBrowserCheck('not-a-url')).toBe(false);
-    expect(needsBrowserCheck(null)).toBe(false);
-    expect(needsBrowserCheck(undefined)).toBe(false);
-  });
+beforeEach(() => {
+  mockBehavior = {};
+  mockAvailable = true;
+  mockLaunches = 0;
+  mockClosedContexts = 0;
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+  jest.spyOn(console, 'error').mockImplementation(() => {});
 });
 
-describe('recheckWithBrowser', () => {
-  const mockSites = [
-    { id: 1, url: 'https://example.com', country: 'Testland' },
-    { id: 2, url: 'https://bhas.gov.ba/', country: 'Bosnia' },
-  ];
+afterEach(() => jest.restoreAllMocks());
 
-  const mockFetchResults = [
-    { site_id: 1, status_code: 200, response_time_ms: 100, is_up: true, error_message: null, check_type: 'scheduled' },
-    { site_id: 2, status_code: 403, response_time_ms: 200, is_up: true, error_message: null, check_type: 'scheduled' },
-  ];
+test('does not launch a browser when nothing is down', async () => {
+  const input = [row(1, true), row(2, true)];
+  const out = await recheckWithBrowser(input, sites);
+  expect(out).toEqual(input);
+  expect(mockLaunches).toBe(0);
+});
 
-  test('returns original results when Playwright is not installed', async () => {
-    const results = await recheckWithBrowser([...mockFetchResults], mockSites);
-    expect(results).toEqual(mockFetchResults);
-  });
+test('a down site that loads in the browser becomes up', async () => {
+  mockBehavior['https://blocked.example'] = { status: 200 };
+  const out = await recheckWithBrowser([row(1, true), row(2, false)], sites);
+  expect(out[1]).toMatchObject({ site_id: 2, is_up: true, status_code: 200, error_message: null });
+  expect(out[1]).not.toHaveProperty('_title');
+});
 
-  test('returns original results when no sites need browser check', async () => {
-    const sitesNoBrowser = [
-      { id: 1, url: 'https://example.com', country: 'Testland' },
-      { id: 3, url: 'https://other.org', country: 'Otherland' },
-    ];
-    const resultsNoBrowser = [
-      { site_id: 1, status_code: 200, response_time_ms: 100, is_up: true, error_message: null, check_type: 'scheduled' },
-      { site_id: 3, status_code: 200, response_time_ms: 150, is_up: true, error_message: null, check_type: 'scheduled' },
-    ];
+test('a site that fails in the browser too keeps its fetch error', async () => {
+  mockBehavior['https://dead.example'] = { error: 'net::ERR_CONNECTION_TIMED_OUT' };
+  const input = [row(3, false)];
+  const out = await recheckWithBrowser(input, sites);
+  expect(out[0]).toEqual(input[0]);
+});
 
-    const results = await recheckWithBrowser([...resultsNoBrowser], sitesNoBrowser);
-    expect(results).toEqual(resultsNoBrowser);
-  });
+test('the browser uses the same up rule as fetch (403 is up, 404 is down)', async () => {
+  mockBehavior['https://walled.example'] = { status: 403 };
+  mockBehavior['https://dead.example'] = { status: 404 };
+  const out = await recheckWithBrowser([row(4, false), row(3, false)], sites);
+  expect(out[0].is_up).toBe(true);
+  expect(out[1].is_up).toBe(false);
+});
 
-  test('does not modify results for non-browser-check sites', async () => {
-    const results = await recheckWithBrowser([...mockFetchResults], mockSites);
-    expect(results[0]).toEqual(mockFetchResults[0]);
-  });
+test('never overrides a site the fetch pass found up', async () => {
+  mockBehavior['https://up.example'] = { error: 'boom' };
+  const input = [row(1, true)];
+  const out = await recheckWithBrowser(input, sites);
+  expect(out).toEqual(input);
+});
+
+test('closes every context it opens', async () => {
+  const out = await recheckWithBrowser([row(2, false), row(3, false), row(4, false)], sites);
+  expect(out.every(r => r.is_up)).toBe(true);
+  expect(mockClosedContexts).toBe(3);
+});
+
+test('ignores results for unknown sites', async () => {
+  const input = [row(99, false)];
+  const out = await recheckWithBrowser(input, sites);
+  expect(out).toEqual(input);
+  expect(mockLaunches).toBe(0);
+});
+
+test('returns results unchanged when Playwright is unavailable', async () => {
+  mockAvailable = false;
+  const input = [row(2, false)];
+  const out = await recheckWithBrowser(input, sites);
+  expect(out).toEqual(input);
 });

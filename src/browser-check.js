@@ -1,55 +1,20 @@
 /**
- * Browser-based fallback checker for bot-protected sites.
+ * Browser-based fallback checker.
  *
- * Some NSO sites use captchas or aggressive bot protection that blocks
- * fetch-based requests. This module uses Playwright (headless Chromium)
- * to re-check those sites after the initial fetch pass.
+ * Some sites refuse plain HTTP clients at the connection level (resets,
+ * TLS fingerprinting, JavaScript-only front pages) but serve a real
+ * browser. After the fetch pass and its recheck, every site that is still
+ * down gets one more try in headless Chromium. The browser can only turn
+ * a "down" into an "up"; it never overrides a site the fetch pass found up.
  */
 
-// Hostnames that need a browser-based check
-const BROWSER_CHECK_HOSTS = new Set([
-  'bhas.gov.ba',            // Bosnia - bot protection / captcha
-  'www.ine.pt',             // Portugal - access denied
-  'statisticsguyana.gov.gy', // Guyana - bot protection
-  'www.armstat.am',         // Armenia - bot protection
-  'ask.rks-gov.net',        // Kosovo - bot protection
-  'www.csb.gov.kw',         // Kuwait - bot protection
-  'www.statistics.gov.rw',  // Rwanda - bot protection
-  'statistics.gov.ag',      // Antigua and Barbuda - bot protection
-  'www.ansd.sn',            // Senegal - bot protection
-  'www.statistics.gov.sb',  // Solomon Islands - bot protection
-  'vbos.gov.vu',            // Vanuatu - bot protection
+const { isUpStatus, mapPool, config: fetchConfig } = require('./site-check');
 
-  'stats.gov.ck',           // Cook Islands - bot protection
-  'www.ubos.org',           // Uganda - slow load, bot protection
-  'rosstat.gov.ru',         // Russia - SSL cert issue + bot protection
-  'www.bbs.gov.bd',         // Bangladesh - bot protection
-  'www.statistica.sm',      // San Marino - bot protection
-  'www.ons.dz',             // Algeria - bot protection
-  'kostat.go.kr',           // South Korea - bot protection
-  'www.dosm.gov.my',        // Malaysia - bot protection
-]);
-
-/**
- * Check if a URL belongs to a host that needs browser-based checking.
- */
-function needsBrowserCheck(url) {
-  try {
-    return BROWSER_CHECK_HOSTS.has(new URL(url).hostname);
-  } catch {
-    return false;
-  }
-}
-
-// Phrases in body text that indicate the page is blocked, not truly up
-const BLOCK_PHRASES = [
-  'access denied',
-  '403 forbidden',
-  'captcha',
-  'please verify you are a human',
-  'blocked',
-  'robot check',
-];
+const browserConfig = {
+  // Sites loaded at the same time, each in its own browser context
+  concurrency: parseInt(process.env.BROWSER_CONCURRENCY) || 4,
+  timeout: parseInt(process.env.BROWSER_TIMEOUT) || 30000,
+};
 
 /**
  * Try to load Playwright. Returns the module or null if unavailable.
@@ -63,15 +28,65 @@ function loadPlaywright() {
 }
 
 /**
- * Re-check bot-protected sites using a headless browser.
+ * Load one site in a fresh context. Returns a result row.
+ */
+async function checkInBrowser(browser, site) {
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    userAgent: fetchConfig.userAgent,
+    locale: 'en-US',
+    viewport: { width: 1366, height: 768 },
+  });
+  const startTime = Date.now();
+  try {
+    const page = await context.newPage();
+    const response = await page.goto(site.url, {
+      waitUntil: 'domcontentloaded',
+      timeout: browserConfig.timeout,
+    });
+    const responseTime = Date.now() - startTime;
+    const status = response ? response.status() : 0;
+    const headers = response ? new Headers(response.headers()) : undefined;
+    const isUp = status > 0 && isUpStatus(status, headers);
+    let title = '';
+    try { title = (await page.title()).slice(0, 60); } catch { /* ignore */ }
+
+    return {
+      site_id: site.id,
+      status_code: status || null,
+      response_time_ms: responseTime,
+      is_up: isUp,
+      error_message: isUp ? null : `Browser: HTTP ${status}`,
+      check_type: 'scheduled',
+      _title: title,
+    };
+  } catch (err) {
+    return {
+      site_id: site.id,
+      status_code: null,
+      response_time_ms: Date.now() - startTime,
+      is_up: false,
+      error_message: `Browser: ${err.message.split('\n')[0]}`.slice(0, 255),
+      check_type: 'scheduled',
+    };
+  } finally {
+    try { await context.close(); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Re-check every site that is still down using a headless browser.
  *
- * @param {Array} fetchResults - Results from the fetch-based checker
- * @param {Array} sites - Full site objects (with id, url, country, etc.)
- * @returns {Array} Merged results with browser check overrides
+ * @param {Array} fetchResults - Results from the fetch pass (and recheck)
+ * @param {Array} sites - Site objects (with id, url, country)
+ * @returns {Array} Results, with browser successes replacing failures
  */
 async function recheckWithBrowser(fetchResults, sites) {
-  const browserSites = sites.filter(s => needsBrowserCheck(s.url));
-  if (browserSites.length === 0) return fetchResults;
+  const byId = new Map(sites.map(s => [s.id, s]));
+  const downSites = fetchResults
+    .filter(r => !r.is_up && byId.has(r.site_id))
+    .map(r => byId.get(r.site_id));
+  if (downSites.length === 0) return fetchResults;
 
   const pw = loadPlaywright();
   if (!pw) {
@@ -80,74 +95,32 @@ async function recheckWithBrowser(fetchResults, sites) {
   }
 
   let browser;
+  const replacements = new Map();
   try {
-    console.log(`\nBrowser re-check: launching Chromium for ${browserSites.length} sites...`);
-    browser = await pw.chromium.launch({ headless: true });
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
-    const page = await context.newPage();
+    console.log(`\nBrowser fallback: launching Chromium for ${downSites.length} sites still down...`);
+    // CHROMIUM_PATH: use an already installed Chromium (local testing)
+    browser = await pw.chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined });
 
-    for (const site of browserSites) {
-      const resultIndex = fetchResults.findIndex(r => r.site_id === site.id);
-      if (resultIndex === -1) continue;
+    await mapPool(downSites, browserConfig.concurrency, async (site) => {
+      const result = await checkInBrowser(browser, site);
+      const { _title, ...row } = result;
+      const tag = row.is_up ? '✓' : '✗';
+      const detail = row.is_up ? `HTTP ${row.status_code}` : row.error_message;
+      const titleNote = _title ? ` "${_title}"` : '';
+      console.log(`  ${tag} ${site.country} [browser] ${detail}, ${row.response_time_ms}ms${titleNote}`);
+      if (row.is_up) replacements.set(site.id, row);
+    });
 
-      try {
-        const startTime = Date.now();
-        const response = await page.goto(site.url, {
-          waitUntil: 'commit',
-          timeout: 30000,
-        });
-        const responseTime = Date.now() - startTime;
-
-        const status = response ? response.status() : 0;
-        const statusOk = status >= 200 && status < 400;
-
-        // Check for block phrases in visible body text
-        let blocked = false;
-        try {
-          const bodyText = await page.evaluate(() =>
-            document.body ? document.body.innerText.toLowerCase() : ''
-          );
-          blocked = BLOCK_PHRASES.some(phrase => bodyText.includes(phrase));
-        } catch {
-          // If we can't read body, don't flag as blocked
-        }
-
-        const isUp = statusOk && !blocked;
-        const tag = isUp ? '✓' : '✗';
-        const reason = blocked ? ' (blocked content detected)' : '';
-        console.log(`  ${tag} ${site.country} — Browser HTTP ${status}, ${responseTime}ms${reason}`);
-
-        fetchResults[resultIndex] = {
-          site_id: site.id,
-          status_code: status,
-          response_time_ms: responseTime,
-          is_up: isUp,
-          error_message: isUp ? null : `Browser: HTTP ${status}${reason}`,
-          check_type: 'scheduled',
-        };
-      } catch (err) {
-        console.log(`  ✗ ${site.country} — Browser error: ${err.message}`);
-
-        fetchResults[resultIndex] = {
-          site_id: site.id,
-          status_code: null,
-          response_time_ms: null,
-          is_up: false,
-          error_message: `Browser: ${err.message}`.slice(0, 255),
-          check_type: 'scheduled',
-        };
-      }
-    }
-
-    await browser.close();
+    console.log(`  Browser recovered ${replacements.size} of ${downSites.length}.`);
   } catch (err) {
     console.error(`\n⚠ Browser check failed: ${err.message}`);
+  } finally {
     if (browser) {
       try { await browser.close(); } catch { /* ignore */ }
     }
   }
 
-  return fetchResults;
+  return fetchResults.map(r => replacements.get(r.site_id) || r);
 }
 
-module.exports = { BROWSER_CHECK_HOSTS, needsBrowserCheck, recheckWithBrowser };
+module.exports = { recheckWithBrowser, checkInBrowser, browserConfig };

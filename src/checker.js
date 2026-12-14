@@ -8,42 +8,20 @@
  *   SUPABASE_URL=xxx SUPABASE_SERVICE_KEY=xxx node src/checker.js
  */
 
-const { supabase } = require('./supabase');
 const fs = require('fs');
 const path = require('path');
-const { Agent } = require('undici');
-const { isRetryableError, formatError } = require('./utils/errors');
-const { recheckWithBrowser, needsBrowserCheck } = require('./browser-check');
+const {
+  SSL_BYPASS_HOSTS, hostnameOf, getDispatcher, checkSite, sslNowValid, mapPool, sleep,
+} = require('./site-check');
+const { recheckWithBrowser } = require('./browser-check');
 
 // Configuration
 const config = {
-  // Request timeout in milliseconds
-  checkTimeout: parseInt(process.env.CHECK_TIMEOUT) || 30000,
-
-  // Number of concurrent checks
-  batchSize: parseInt(process.env.BATCH_SIZE) || 10,
-
-  // Delay between batches (ms) - be nice to servers
-  batchDelay: parseInt(process.env.BATCH_DELAY) || 1000,
-
-  // User agent for requests
-  userAgent: process.env.USER_AGENT || 'NSO-Uptime-Monitor/1.0 (https://opendatawatch.com; contact@opendatawatch.com)',
-
-  // Retry failed checks
-  maxRetries: parseInt(process.env.MAX_RETRIES) || 1,
-  retryDelay: parseInt(process.env.RETRY_DELAY) || 5000,
+  // Number of sites checked at the same time
+  concurrency: parseInt(process.env.BATCH_SIZE) || 20,
+  // Wait before rechecking sites that failed the first pass (ms)
+  recheckDelay: process.env.RECHECK_DELAY !== undefined ? parseInt(process.env.RECHECK_DELAY) : 120000,
 };
-
-// Hosts that require SSL certificate verification bypass
-const SSL_BYPASS_HOSTS = new Set([
-  'nsia.gov.af',         // Afghanistan - SSL error + SPA (root URL returns 200)
-  'www.knbs.or.ke',      // Kenya - UNABLE_TO_VERIFY_LEAF_SIGNATURE
-  'www.lisgis.gov.lr',   // Liberia - ERR_TLS_CERT_ALTNAME_INVALID
-  '1212.mn',             // Mongolia - UNABLE_TO_VERIFY_LEAF_SIGNATURE
-  'www.ine.gov.mz',      // Mozambique - UNABLE_TO_VERIFY_LEAF_SIGNATURE
-  'rosstat.gov.ru',      // Russia - UNABLE_TO_VERIFY_LEAF_SIGNATURE
-  'www.nso.gov.vn',      // Vietnam - UNABLE_TO_VERIFY_LEAF_SIGNATURE
-]);
 
 // Hosts monitored exclusively by UptimeRobot — skip DB insert to avoid overwriting their results
 const UPTIMEROBOT_ONLY_HOSTS = new Set([
@@ -53,168 +31,71 @@ const UPTIMEROBOT_ONLY_HOSTS = new Set([
   'niuestatistics.nu',   // Niue - blocks GitHub Actions IPs
 ]);
 
-const insecureDispatcher = new Agent({
-  connect: { rejectUnauthorized: false },
-});
-
-function getDispatcher(url) {
-  try {
-    return SSL_BYPASS_HOSTS.has(new URL(url).hostname) ? insecureDispatcher : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 // Dry run: run every check but write nothing to the database
 const DRY_RUN = process.argv.includes('--dry-run') || process.env.DRY_RUN === 'true';
 
 // Logs directory (created when needed)
 const logsDir = path.join(__dirname, '..', 'logs');
 
-/**
- * Check if a single site is accessible
- */
-async function checkSite(site, retryCount = 0) {
-  const startTime = Date.now();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), config.checkTimeout);
-
-  try {
-    // Use HEAD request first (faster), fall back to GET if needed
-    let response;
-    try {
-      response = await fetch(site.url, {
-        method: 'HEAD',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': config.userAgent,
-          'Accept': 'text/html,application/xhtml+xml',
-        },
-        redirect: 'follow',
-        dispatcher: getDispatcher(site.url),
-      });
-    } catch (headError) {
-      // Some servers don't support HEAD, try GET
-      if (headError.name !== 'AbortError') {
-        response = await fetch(site.url, {
-          method: 'GET',
-          signal: controller.signal,
-          headers: {
-            'User-Agent': config.userAgent,
-            'Accept': 'text/html,application/xhtml+xml',
-          },
-          redirect: 'follow',
-          dispatcher: getDispatcher(site.url),
-        });
-      } else {
-        throw headError;
-      }
-    }
-    
-    const responseTime = Date.now() - startTime;
-    
-    // Count 2xx, 3xx as up, and also 403 (bot protection indicates a working site)
-    const isUp = (response.status >= 200 && response.status < 400) || response.status === 403;
-
-    // If SSL bypass was used and the site is up, probe with normal SSL to detect fixed certs
-    if (isUp && getDispatcher(site.url)) {
-      try {
-        const probeController = new AbortController();
-        const probeTimeout = setTimeout(() => probeController.abort(), 10000);
-        await fetch(site.url, {
-          method: 'HEAD',
-          signal: probeController.signal,
-          headers: { 'User-Agent': config.userAgent },
-          redirect: 'follow',
-        });
-        clearTimeout(probeTimeout);
-        console.log(`  ℹ [SSL bypass] ${site.country} — certificate now valid, bypass may be removable`);
-      } catch {
-        // SSL still broken — bypass is still needed, nothing to report
-      }
-    }
-
-    return {
-      site_id: site.id,
-      status_code: response.status,
-      response_time_ms: responseTime,
-      is_up: isUp,
-      error_message: isUp ? null : `HTTP ${response.status}`,
-      check_type: 'scheduled',
-    };
-    
-  } catch (error) {
-    const responseTime = Date.now() - startTime;
-
-    // Retry logic for transient errors
-    if (retryCount < config.maxRetries && isRetryableError(error)) {
-      console.log(`  ⟳ Retrying ${site.country} (${retryCount + 1}/${config.maxRetries})...`);
-      await sleep(config.retryDelay);
-      return checkSite(site, retryCount + 1);
-    }
-
-    return {
-      site_id: site.id,
-      status_code: null,
-      response_time_ms: responseTime,
-      is_up: false,
-      error_message: formatError(error),
-      check_type: 'scheduled',
-    };
-  } finally {
-    clearTimeout(timeout);
-  }
+function logResult(site, result, label = '') {
+  const status = result.is_up ? '✓' : '✗';
+  const time = result.response_time_ms != null ? `${result.response_time_ms}ms` : 'N/A';
+  const code = result.status_code != null ? ` HTTP ${result.status_code}` : '';
+  const err = result.is_up ? '' : ` (${result.error_message})`;
+  const sslTag = getDispatcher(site.url) ? ' [SSL bypass]' : '';
+  console.log(`  ${status} ${site.country}${label}${code} ${time}${err}${sslTag}`);
 }
 
 /**
- * Sleep helper
+ * First pass: check every site with a fixed number in flight.
  */
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+async function checkAllSites(sites, options = {}) {
+  const concurrency = options.concurrency ?? config.concurrency;
+  console.log(`\nChecking ${sites.length} sites, ${concurrency} at a time...\n`);
+  return mapPool(sites, concurrency, async (site) => {
+    const result = await checkSite(site, { log: console.log, ...options.checkOptions });
+    logResult(site, result);
+    if (result.is_up && getDispatcher(site.url) && await sslNowValid(site.url)) {
+      console.log(`  ℹ [SSL bypass] ${site.country} — certificate now valid, bypass may be removable`);
+    }
+    return result;
+  });
 }
 
 /**
- * Process sites in batches
+ * Second pass: after a pause, check again every site that failed.
+ * A site that is up on either pass counts as up.
  */
-async function checkAllSites(sites) {
-  const results = [];
-  const totalSites = sites.length;
-  let processed = 0;
-  
-  console.log(`\nChecking ${totalSites} sites in batches of ${config.batchSize}...\n`);
-  
-  for (let i = 0; i < totalSites; i += config.batchSize) {
-    const batch = sites.slice(i, i + config.batchSize);
-    const batchNumber = Math.floor(i / config.batchSize) + 1;
-    const totalBatches = Math.ceil(totalSites / config.batchSize);
-    
-    console.log(`Batch ${batchNumber}/${totalBatches}:`);
-    
-    const batchResults = await Promise.all(
-      batch.map(async (site) => {
-        const result = await checkSite(site);
-        const status = result.is_up ? '✓' : '✗';
-        const time = result.response_time_ms ? `${result.response_time_ms}ms` : 'N/A';
-        const sslTag = getDispatcher(site.url) ? ' [SSL bypass]' : '';
-        console.log(`  ${status} ${site.country} (${time})${sslTag}`);
-        return result;
-      })
-    );
-    
-    results.push(...batchResults);
-    processed += batch.length;
-    
-    // Progress update
-    const percent = Math.round((processed / totalSites) * 100);
-    console.log(`  Progress: ${processed}/${totalSites} (${percent}%)\n`);
-    
-    // Delay between batches
-    if (i + config.batchSize < totalSites) {
-      await sleep(config.batchDelay);
-    }
-  }
-  
-  return results;
+async function recheckDownSites(results, sites, options = {}) {
+  const delay = options.recheckDelay ?? config.recheckDelay;
+  const byId = new Map(sites.map(s => [s.id, s]));
+  const down = results.filter(r => !r.is_up && byId.has(r.site_id));
+  if (down.length === 0) return results;
+
+  console.log(`\nRecheck: ${down.length} sites failed; checking again in ${Math.round(delay / 1000)}s...`);
+  if (delay > 0) await sleep(delay);
+
+  const rechecked = await mapPool(down, options.concurrency ?? config.concurrency, async (first) => {
+    const site = byId.get(first.site_id);
+    const second = await checkSite(site, { log: console.log, ...options.checkOptions });
+    logResult(site, second, ' [recheck]');
+    return second;
+  });
+
+  const replacements = new Map(rechecked.filter(r => r.is_up).map(r => [r.site_id, r]));
+  console.log(`  Recheck recovered ${replacements.size} of ${down.length}.`);
+  return results.map(r => replacements.get(r.site_id) || r);
+}
+
+/**
+ * Full pipeline: first pass, recheck, then a headless browser for
+ * whatever is still down.
+ */
+async function runAllChecks(sites, options = {}) {
+  const first = await checkAllSites(sites, options);
+  const afterRecheck = await recheckDownSites(first, sites, options);
+  const browser = options.recheckWithBrowser ?? recheckWithBrowser;
+  return browser(afterRecheck, sites);
 }
 
 /**
@@ -287,6 +168,8 @@ async function main() {
   }
 
   try {
+    const { supabase } = require('./supabase');
+
     // Fetch all active sites
     console.log('\nFetching sites from database...');
     const { data: sites, error: fetchError } = await supabase
@@ -308,36 +191,22 @@ async function main() {
     console.log(`Found ${sites.length} active sites.`);
 
     // Log SSL bypass hosts
-    const bypassSites = sites.filter(s => {
-      try { return SSL_BYPASS_HOSTS.has(new URL(s.url).hostname); } catch { return false; }
-    });
+    const bypassSites = sites.filter(s => SSL_BYPASS_HOSTS.has(hostnameOf(s.url)));
     if (bypassSites.length > 0) {
       console.log(`\nSSL bypass enabled for ${bypassSites.length} sites:`);
       bypassSites.forEach(s => console.log(`  → ${s.country}: ${s.url}`));
     }
 
-    // Log browser check hosts
-    const browserSites = sites.filter(s => needsBrowserCheck(s.url));
-    if (browserSites.length > 0) {
-      console.log(`\nBrowser check enabled for ${browserSites.length} sites:`);
-      browserSites.forEach(s => console.log(`  → ${s.country}: ${s.url}`));
-    }
-
     // Filter out sites handled exclusively by UptimeRobot before checking
     // (a dry run checks them too, to see whether they are reachable from here)
-    const sitesToCheck = DRY_RUN ? sites : sites.filter(s => {
-      try { return !UPTIMEROBOT_ONLY_HOSTS.has(new URL(s.url).hostname); } catch { return true; }
-    });
+    const sitesToCheck = DRY_RUN ? sites : sites.filter(s => !UPTIMEROBOT_ONLY_HOSTS.has(hostnameOf(s.url)));
     const skipped = sites.length - sitesToCheck.length;
     if (skipped > 0) {
       console.log(`\nSkipping ${skipped} UptimeRobot-only sites.`);
     }
 
-    // Run checks
-    const results = await checkAllSites(sitesToCheck);
-    
-    // Re-check bot-protected sites with headless browser
-    const finalResults = await recheckWithBrowser(results, sites);
+    // Fetch pass, recheck of failures, then headless browser for what is still down
+    const finalResults = await runAllChecks(sitesToCheck);
 
     if (DRY_RUN) {
       const sitesById = new Map(sites.map(s => [s.id, s]));
@@ -421,3 +290,5 @@ async function main() {
 if (require.main === module) {
   main();
 }
+
+module.exports = { checkAllSites, recheckDownSites, runAllChecks, UPTIMEROBOT_ONLY_HOSTS };
