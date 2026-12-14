@@ -37,8 +37,12 @@ const SSL_BYPASS_HOSTS = new Set([
   'www.nso.gov.vn',      // Vietnam - UNABLE_TO_VERIFY_LEAF_SIGNATURE
 ]);
 
+// Undici gives up on a TCP connection after 10s by default, separately
+// from the request timeout. Distant servers need longer.
+const connectTimeout = Math.min(config.checkTimeout, 30000);
+const defaultDispatcher = new Agent({ connect: { timeout: connectTimeout } });
 const insecureDispatcher = new Agent({
-  connect: { rejectUnauthorized: false },
+  connect: { timeout: connectTimeout, rejectUnauthorized: false },
 });
 
 function hostnameOf(url) {
@@ -50,7 +54,7 @@ function hostnameOf(url) {
 }
 
 function getDispatcher(url) {
-  return SSL_BYPASS_HOSTS.has(hostnameOf(url)) ? insecureDispatcher : undefined;
+  return SSL_BYPASS_HOSTS.has(hostnameOf(url)) ? insecureDispatcher : defaultDispatcher;
 }
 
 /**
@@ -85,7 +89,7 @@ async function getOnce(url, options = {}) {
       signal: controller.signal,
       headers: { 'User-Agent': config.userAgent, ...REQUEST_HEADERS },
       redirect: 'follow',
-      dispatcher: 'dispatcher' in options ? (options.dispatcher || undefined) : getDispatcher(url),
+      dispatcher: options.dispatcher || getDispatcher(url),
     });
     // Free the connection without downloading the page
     try { await response.body?.cancel(); } catch { /* ignore */ }
@@ -154,7 +158,7 @@ async function checkSite(site, options = {}) {
  */
 async function sslNowValid(url) {
   try {
-    await getOnce(url, { timeout: 10000, dispatcher: null });
+    await getOnce(url, { timeout: 10000, dispatcher: defaultDispatcher });
     return true;
   } catch {
     return false;
@@ -179,8 +183,13 @@ async function mapPool(items, concurrency, fn) {
   return results;
 }
 
+function usesSslBypass(url) {
+  return SSL_BYPASS_HOSTS.has(hostnameOf(url));
+}
+
 module.exports = {
   config,
+  usesSslBypass,
   SSL_BYPASS_HOSTS,
   hostnameOf,
   getDispatcher,

@@ -73,11 +73,11 @@ test('a down site that loads in the browser becomes up', async () => {
   expect(out[1]).not.toHaveProperty('_title');
 });
 
-test('a site that fails in the browser too keeps its fetch error', async () => {
+test('a site that fails in the browser too keeps its fetch result, with both errors', async () => {
   mockBehavior['https://dead.example'] = { error: 'net::ERR_CONNECTION_TIMED_OUT' };
   const input = [row(3, false)];
   const out = await recheckWithBrowser(input, sites);
-  expect(out[0]).toEqual(input[0]);
+  expect(out[0]).toEqual({ ...input[0], error_message: 'fetch failed: ECONNRESET; Browser: net::ERR_CONNECTION_TIMED_OUT' });
 });
 
 test('the browser uses the same up rule as fetch (403 is up, 404 is down)', async () => {

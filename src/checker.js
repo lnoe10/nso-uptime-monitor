@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const {
-  SSL_BYPASS_HOSTS, hostnameOf, getDispatcher, checkSite, sslNowValid, mapPool, sleep,
+  SSL_BYPASS_HOSTS, hostnameOf, usesSslBypass, checkSite, sslNowValid, mapPool, sleep,
 } = require('./site-check');
 const { recheckWithBrowser } = require('./browser-check');
 
@@ -42,7 +42,7 @@ function logResult(site, result, label = '') {
   const time = result.response_time_ms != null ? `${result.response_time_ms}ms` : 'N/A';
   const code = result.status_code != null ? ` HTTP ${result.status_code}` : '';
   const err = result.is_up ? '' : ` (${result.error_message})`;
-  const sslTag = getDispatcher(site.url) ? ' [SSL bypass]' : '';
+  const sslTag = usesSslBypass(site.url) ? ' [SSL bypass]' : '';
   console.log(`  ${status} ${site.country}${label}${code} ${time}${err}${sslTag}`);
 }
 
@@ -55,7 +55,7 @@ async function checkAllSites(sites, options = {}) {
   return mapPool(sites, concurrency, async (site) => {
     const result = await checkSite(site, { log: console.log, ...options.checkOptions });
     logResult(site, result);
-    if (result.is_up && getDispatcher(site.url) && await sslNowValid(site.url)) {
+    if (result.is_up && usesSslBypass(site.url) && await sslNowValid(site.url)) {
       console.log(`  ℹ [SSL bypass] ${site.country} — certificate now valid, bypass may be removable`);
     }
     return result;

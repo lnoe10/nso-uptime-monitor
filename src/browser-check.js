@@ -96,6 +96,7 @@ async function recheckWithBrowser(fetchResults, sites) {
 
   let browser;
   const replacements = new Map();
+  const browserErrors = new Map();
   try {
     console.log(`\nBrowser fallback: launching Chromium for ${downSites.length} sites still down...`);
     // CHROMIUM_PATH: use an already installed Chromium (local testing)
@@ -109,6 +110,7 @@ async function recheckWithBrowser(fetchResults, sites) {
       const titleNote = _title ? ` "${_title}"` : '';
       console.log(`  ${tag} ${site.country} [browser] ${detail}, ${row.response_time_ms}ms${titleNote}`);
       if (row.is_up) replacements.set(site.id, row);
+      else browserErrors.set(site.id, row.error_message);
     });
 
     console.log(`  Browser recovered ${replacements.size} of ${downSites.length}.`);
@@ -120,7 +122,14 @@ async function recheckWithBrowser(fetchResults, sites) {
     }
   }
 
-  return fetchResults.map(r => replacements.get(r.site_id) || r);
+  return fetchResults.map(r => {
+    if (replacements.has(r.site_id)) return replacements.get(r.site_id);
+    // Still down: keep the fetch result, noting what the browser saw
+    if (browserErrors.has(r.site_id)) {
+      return { ...r, error_message: `${r.error_message}; ${browserErrors.get(r.site_id)}`.slice(0, 255) };
+    }
+    return r;
+  });
 }
 
 module.exports = { recheckWithBrowser, checkInBrowser, browserConfig };
