@@ -88,6 +88,21 @@ test('the browser uses the same up rule as fetch (403 is up, 404 is down)', asyn
   expect(out[1].is_up).toBe(false);
 });
 
+test('copes with header values Playwright joined with newlines', async () => {
+  mockBehavior['https://blocked.example'] = {
+    status: 200,
+    headers: { link: '<https://a.example/>; rel="x"\n<https://b.example/>; rel="y"', 'set-cookie': 'a=1\nb=2' },
+  };
+  const out = await recheckWithBrowser([row(2, false)], sites);
+  expect(out[0]).toMatchObject({ is_up: true, status_code: 200 });
+});
+
+test('a Cloudflare challenge in the browser counts as up', async () => {
+  mockBehavior['https://walled.example'] = { status: 503, headers: { 'cf-mitigated': 'challenge' } };
+  const out = await recheckWithBrowser([row(4, false)], sites);
+  expect(out[0].is_up).toBe(true);
+});
+
 test('never overrides a site the fetch pass found up', async () => {
   mockBehavior['https://up.example'] = { error: 'boom' };
   const input = [row(1, true)];

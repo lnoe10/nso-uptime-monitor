@@ -46,7 +46,10 @@ async function checkInBrowser(browser, site) {
     });
     const responseTime = Date.now() - startTime;
     const status = response ? response.status() : 0;
-    const headers = response ? new Headers(response.headers()) : undefined;
+    // Playwright joins repeated headers with newlines, which the Headers
+    // class rejects; read the plain object instead
+    const raw = response ? response.headers() : {};
+    const headers = { get: name => raw[name.toLowerCase()] ?? null };
     const isUp = status > 0 && isUpStatus(status, headers);
     let title = '';
     try { title = (await page.title()).slice(0, 60); } catch { /* ignore */ }
