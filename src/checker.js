@@ -65,6 +65,9 @@ function getDispatcher(url) {
   }
 }
 
+// Dry run: run every check but write nothing to the database
+const DRY_RUN = process.argv.includes('--dry-run') || process.env.DRY_RUN === 'true';
+
 // Logs directory (created when needed)
 const logsDir = path.join(__dirname, '..', 'logs');
 
@@ -275,6 +278,7 @@ async function main() {
   console.log('═'.repeat(60));
   console.log('NSO Uptime Monitor');
   console.log(`Started at: ${new Date().toISOString()}`);
+  if (DRY_RUN) console.log('DRY RUN: results will not be written to the database');
   console.log('═'.repeat(60));
 
   // Ensure logs directory exists
@@ -320,7 +324,8 @@ async function main() {
     }
 
     // Filter out sites handled exclusively by UptimeRobot before checking
-    const sitesToCheck = sites.filter(s => {
+    // (a dry run checks them too, to see whether they are reachable from here)
+    const sitesToCheck = DRY_RUN ? sites : sites.filter(s => {
       try { return !UPTIMEROBOT_ONLY_HOSTS.has(new URL(s.url).hostname); } catch { return true; }
     });
     const skipped = sites.length - sitesToCheck.length;
@@ -334,30 +339,41 @@ async function main() {
     // Re-check bot-protected sites with headless browser
     const finalResults = await recheckWithBrowser(results, sites);
 
-    // Remove any existing scheduled checks for these sites in the current hour
-    // (prevents duplicates on re-runs or manual triggers)
-    const siteIds = finalResults.map(r => r.site_id);
-    const hourStart = new Date();
-    hourStart.setMinutes(0, 0, 0);
-    const { error: deleteError } = await supabase
-      .from('uptime_checks')
-      .delete()
-      .in('site_id', siteIds)
-      .eq('check_type', 'scheduled')
-      .gte('checked_at', hourStart.toISOString());
+    if (DRY_RUN) {
+      const sitesById = new Map(sites.map(s => [s.id, s]));
+      const detailFile = path.join(logsDir, `results-${Date.now()}.json`);
+      fs.writeFileSync(detailFile, JSON.stringify(finalResults.map(r => ({
+        country: sitesById.get(r.site_id)?.country,
+        url: sitesById.get(r.site_id)?.url,
+        ...r,
+      })), null, 2));
+      console.log(`DRY RUN: skipped database write; per-site results saved to ${detailFile}`);
+    } else {
+      // Remove any existing scheduled checks for these sites in the current hour
+      // (prevents duplicates on re-runs or manual triggers)
+      const siteIds = finalResults.map(r => r.site_id);
+      const hourStart = new Date();
+      hourStart.setMinutes(0, 0, 0);
+      const { error: deleteError } = await supabase
+        .from('uptime_checks')
+        .delete()
+        .in('site_id', siteIds)
+        .eq('check_type', 'scheduled')
+        .gte('checked_at', hourStart.toISOString());
 
-    if (deleteError) {
-      console.warn(`Warning: failed to clear previous results: ${deleteError.message}`);
-    }
+      if (deleteError) {
+        console.warn(`Warning: failed to clear previous results: ${deleteError.message}`);
+      }
 
-    // Insert results into database
-    console.log('Saving results to database...');
-    const { error: insertError } = await supabase
-      .from('uptime_checks')
-      .insert(finalResults);
+      // Insert results into database
+      console.log('Saving results to database...');
+      const { error: insertError } = await supabase
+        .from('uptime_checks')
+        .insert(finalResults);
 
-    if (insertError) {
-      throw new Error(`Failed to save results: ${insertError.message}`);
+      if (insertError) {
+        throw new Error(`Failed to save results: ${insertError.message}`);
+      }
     }
 
     // Generate and display summary

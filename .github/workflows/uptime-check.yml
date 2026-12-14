@@ -12,10 +12,16 @@ on:
         description: 'Number of concurrent checks'
         required: false
         default: '10'
+      dry_run:
+        description: 'Dry run: check every site but write nothing to the database'
+        type: boolean
+        required: false
+        default: false
 
 # Prevent concurrent runs
+# (dry runs get their own group so they never cancel a pending production run)
 concurrency:
-  group: uptime-check
+  group: ${{ github.event.inputs.dry_run == 'true' && format('uptime-check-dry-{0}', github.ref) || 'uptime-check' }}
   cancel-in-progress: false
 
 jobs:
@@ -52,11 +58,16 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps chromium
 
+      - name: Show runner network location (dry runs only)
+        if: github.event.inputs.dry_run == 'true'
+        run: curl -s --max-time 10 https://ipinfo.io/json | grep -v '"ip"\|"loc"\|"postal"' || true
+
       - name: Run uptime checks
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size || '10' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: node src/checker.js
 
       - name: Upload check results
