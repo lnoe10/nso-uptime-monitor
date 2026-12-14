@@ -95,7 +95,38 @@ async function runAllChecks(sites, options = {}) {
   const first = await checkAllSites(sites, options);
   const afterRecheck = await recheckDownSites(first, sites, options);
   const browser = options.recheckWithBrowser ?? recheckWithBrowser;
-  return browser(afterRecheck, sites);
+  const final = await browser(afterRecheck, sites);
+  if (options.stats) {
+    const downCount = rs => rs.filter(r => !r.is_up).length;
+    Object.assign(options.stats, {
+      downFirstPass: downCount(first),
+      downAfterRecheck: downCount(afterRecheck),
+      downFinal: downCount(final),
+    });
+  }
+  return final;
+}
+
+/**
+ * On GitHub Actions, post the run summary as notice annotations so it shows
+ * on the run page and can be read through the API without downloading logs.
+ */
+function emitAnnotations(summary, stats) {
+  if (process.env.GITHUB_ACTIONS !== 'true') return;
+  const escape = t => t.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  const head = `${DRY_RUN ? 'DRY RUN. ' : ''}${summary.up}/${summary.total} up. ` +
+    `Down after first pass: ${stats.downFirstPass}, after recheck: ${stats.downAfterRecheck}, after browser: ${stats.downFinal}.`;
+  const lines = summary.downSites.map(s => `${s.country}: ${s.error}`);
+  const chunks = [];
+  let current = head;
+  for (const line of lines) {
+    if (current.length + line.length + 1 > 3500) { chunks.push(current); current = ''; }
+    current += (current ? '\n' : '') + line;
+  }
+  chunks.push(current);
+  chunks.slice(0, 9).forEach((c, i) => {
+    console.log(`::notice title=Uptime summary ${i + 1}/${chunks.length}::${escape(c)}`);
+  });
 }
 
 /**
@@ -206,7 +237,8 @@ async function main() {
     }
 
     // Fetch pass, recheck of failures, then headless browser for what is still down
-    const finalResults = await runAllChecks(sitesToCheck);
+    const stats = {};
+    const finalResults = await runAllChecks(sitesToCheck, { stats });
 
     if (DRY_RUN) {
       const sitesById = new Map(sites.map(s => [s.id, s]));
@@ -255,6 +287,8 @@ async function main() {
     console.log(`Operational:     ${summary.up} (${summary.uptimePercent}%)`);
     console.log(`Down:            ${summary.down}`);
     console.log(`Avg Response:    ${summary.avgResponseTime}ms`);
+    console.log(`Down after first pass / recheck / browser: ${stats.downFirstPass} / ${stats.downAfterRecheck} / ${stats.downFinal}`);
+    emitAnnotations(summary, stats);
     
     console.log('\nBy Region:');
     Object.entries(summary.byRegion)
@@ -291,4 +325,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { checkAllSites, recheckDownSites, runAllChecks, UPTIMEROBOT_ONLY_HOSTS };
+module.exports = { checkAllSites, recheckDownSites, runAllChecks, emitAnnotations, UPTIMEROBOT_ONLY_HOSTS };

@@ -59,3 +59,23 @@ test('recheck does nothing when every site is up', async () => {
   const out = await recheckDownSites(results, [{ id: 1, country: 'A', url: `${base}/up` }], fast);
   expect(out).toBe(results);
 });
+
+test('emitAnnotations posts escaped notices on GitHub Actions only', () => {
+  const { emitAnnotations } = require('../src/checker');
+  const summary = { up: 2, total: 3, downSites: [{ country: 'C', error: 'HTTP 500\n100%' }] };
+  const stats = { downFirstPass: 2, downAfterRecheck: 1, downFinal: 1 };
+
+  delete process.env.GITHUB_ACTIONS;
+  emitAnnotations(summary, stats);
+  expect(console.log).not.toHaveBeenCalled();
+
+  process.env.GITHUB_ACTIONS = 'true';
+  try {
+    emitAnnotations(summary, stats);
+  } finally {
+    delete process.env.GITHUB_ACTIONS;
+  }
+  const out = console.log.mock.calls.map(c => c[0]);
+  expect(out).toHaveLength(1);
+  expect(out[0]).toBe('::notice title=Uptime summary 1/1::2/3 up. Down after first pass: 2, after recheck: 1, after browser: 1.%0AC: HTTP 500%0A100%25');
+});

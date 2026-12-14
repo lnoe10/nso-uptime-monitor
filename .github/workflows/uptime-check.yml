@@ -60,7 +60,9 @@ jobs:
 
       - name: Show runner network location (dry runs only)
         if: github.event.inputs.dry_run == 'true'
-        run: curl -s --max-time 10 https://ipinfo.io/json | grep -v '"ip"\|"loc"\|"postal"' || true
+        run: |
+          loc=$(curl -s --max-time 10 https://ipinfo.io/json | jq -r '[.city, .region, .country, .org] | join(", ")' || true)
+          echo "::notice title=Runner location::${loc:-unknown}"
 
       - name: Run uptime checks
         env:
