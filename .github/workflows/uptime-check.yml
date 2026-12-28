@@ -17,6 +17,10 @@ on:
         type: boolean
         required: false
         default: false
+      user_agent:
+        description: 'Override the user agent (for testing; leave empty for the default)'
+        required: false
+        default: ''
 
 # Prevent concurrent runs
 # (dry runs get their own group so they never cancel a pending production run)
@@ -70,6 +74,7 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size || '20' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          USER_AGENT: ${{ github.event.inputs.user_agent }}
         run: node src/checker.js
 
       - name: Upload check results
