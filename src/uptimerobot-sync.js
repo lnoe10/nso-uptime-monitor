@@ -9,42 +9,20 @@
  *   SUPABASE_URL=xxx SUPABASE_SERVICE_KEY=xxx UPTIMEROBOT_API_KEY=xxx node src/uptimerobot-sync.js
  */
 
-const { supabase } = require('./supabase');
-
-// UptimeRobot API key
+// UptimeRobot API key (checked when the sync runs)
 const uptimeRobotApiKey = process.env.UPTIMEROBOT_API_KEY;
 
-if (!uptimeRobotApiKey) {
-  console.error('Error: UPTIMEROBOT_API_KEY is required');
-  process.exit(1);
-}
-
 // Mapping of UptimeRobot friendly names to country codes
-// UptimeRobot monitor names should match these keys
+// UptimeRobot monitor names should match these keys.
+// Every site listed here must also have its hostname in UPTIMEROBOT_ONLY_HOSTS
+// in checker.js, so the two jobs never write results for the same site.
+// Other sites are checked by the fetch checker and browser fallback.
 const MONITOR_NAME_TO_COUNTRY_CODE = {
-  // Afghanistan — now handled by SSL bypass in fetch checker
-  'Angola': 'AGO',
-  // Armenia, Bosnia, Guyana, Kosovo, Kuwait, Portugal, Romania,
-  // Antigua & Barbuda, Senegal, Solomon Islands, Vanuatu — now handled by Playwright browser check
-  // Algeria — now handled by Playwright browser check
-  'France': 'FRA',
-  'India': 'IND',
-  'Niue': 'NIU',
-  'Romania': 'ROU',
-  'Iran': 'IRN',
-  // San Marino — now handled by Playwright browser check
-  'Syria': 'SYR',
-  'Ukraine': 'UKR',
-  'China': 'CHN',
-  'Kenya': 'KEN',
-  'Lebanon': 'LBN',
-  'Liberia': 'LBR',
-  'Libya': 'LBY',
-  'Mongolia': 'MNG',
-  'Mozambique': 'MOZ',
-  'Qatar': 'QAT',
-  // Russia — now handled by Playwright browser check (SSL bypass + bot protection)
-  'Vietnam': 'VNM',
+  'France': 'FRA',   // HTTP 400 to GitHub's IPs, even in a browser
+  'India': 'IND',    // blocks GitHub Actions IPs at times
+  'Niue': 'NIU',     // blocks GitHub Actions IPs at times
+  'Romania': 'ROU',  // drops datacenter connections (UptimeRobot fails too)
+  'Ukraine': 'UKR',  // never reached from GitHub (0%); UptimeRobot 83% (Nov 14 to Dec 28, 2026)
 };
 
 /**
@@ -87,6 +65,12 @@ function isUp(status) {
  * Main sync function
  */
 async function syncUptimeRobotData() {
+  if (!uptimeRobotApiKey) {
+    console.error('Error: UPTIMEROBOT_API_KEY is required');
+    process.exit(1);
+  }
+  const { supabase } = require('./supabase');
+
   console.log('═'.repeat(60));
   console.log('UptimeRobot Sync');
   console.log(`Started at: ${new Date().toISOString()}`);
@@ -198,5 +182,9 @@ async function syncUptimeRobotData() {
   }
 }
 
-// Run
-syncUptimeRobotData();
+// Run if executed directly (not imported as module)
+if (require.main === module) {
+  syncUptimeRobotData();
+}
+
+module.exports = { MONITOR_NAME_TO_COUNTRY_CODE, isUp };

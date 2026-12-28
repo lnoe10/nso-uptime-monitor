@@ -29,6 +29,7 @@ const UPTIMEROBOT_ONLY_HOSTS = new Set([
   'www.insee.fr',    // France - blocks GitHub Actions IPs
   'www.mospi.gov.in',    // India - blocks GitHub Actions IPs
   'niuestatistics.nu',   // Niue - blocks GitHub Actions IPs
+  'www.ukrstat.gov.ua',  // Ukraine - never reached from GitHub; UptimeRobot reaches it
 ]);
 
 // Dry run: run every check but write nothing to the database

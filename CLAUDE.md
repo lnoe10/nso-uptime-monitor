@@ -54,10 +54,12 @@ There is no hand-maintained list: any site still down after the fetch pass and i
 In `src/checker.js` → `UPTIMEROBOT_ONLY_HOSTS`:
 - **Romania** (`insse.ro`) — drops connections from all datacenter IPs; UptimeRobot also fails (likely HEAD vs GET issue — may be fixed by upgrading to UptimeRobot paid plan to enable GET monitoring); has a database note
 - **France** (`www.insee.fr`), **India** (`www.mospi.gov.in`), **Niue** (`niuestatistics.nu`): block GitHub Actions IPs
+- **Ukraine** (`www.ukrstat.gov.ua`): 0% reachable from GitHub but 83% from UptimeRobot (Nov 14 to Dec 28, 2026)
 
-## Sites That Block All External Monitoring
-These are confirmed up in a real browser but unreachable from all datacenter IPs including UptimeRobot. They show as down in the dashboard with a database note explaining why:
-- **Angola** (`www.ine.gov.ao`) — 405 error on UptimeRobot (HEAD not supported), also fails browser check from GitHub Actions IPs. May be fixable with UptimeRobot paid GET monitoring.
+`tests/sources.test.js` fails if a site is synced from UptimeRobot but not skipped by the fetch checker, or the other way round.
+
+## Angola
+Angola (`www.ine.gov.ao`) was listed as blocking all monitoring. It only rejects HEAD requests (HTTP 405). With GET it is up from GitHub's runners, so its database note can be cleared.
 
 ## SSL Bypass Sites
 In `src/site-check.js` → `SSL_BYPASS_HOSTS` (fetch checker uses `rejectUnauthorized: false`):
@@ -69,7 +71,7 @@ Browser check also uses `ignoreHTTPSErrors: true` so SSL issues don't affect bro
 Iran and others — confirmed actually down, not a monitoring configuration issue.
 
 ## Testing
-- `npm test`: runs Jest test suite (72 tests); `tests/site-check.test.js` and `tests/pipeline.test.js` run against a local HTTP server
+- `npm test`: runs Jest test suite (78 tests); `tests/site-check.test.js` and `tests/pipeline.test.js` run against a local HTTP server
 - Playwright is replaced by a fake with `{ virtual: true }` in tests, so no browser is needed
 - Tests live in `tests/` directory
 
