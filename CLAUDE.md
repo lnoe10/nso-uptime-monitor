@@ -38,6 +38,7 @@ Credentials are in Supabase dashboard under **Settings → API**. You can also s
 > **Warning:** The import upserts on `url` after stripping trailing slashes. If you change a URL in the CSV, the old URL row remains in Supabase and must be manually deleted via SQL. Changing a URL without cleaning up the old row creates a duplicate, which will cause the dashboard to show stale history for the old URL alongside the new one. Country names/metadata changes (no URL change) update automatically.
 
 ## Important Invariants
+- **User agent**: the `NSO-Uptime-Monitor/1.0` string, for fetch and browser. A Chrome user agent was tried (Dec 2026) and lost Seychelles and Sierra Leone without gaining any site. The workflow's `user_agent` input overrides it for testing.
 - **Up/down rule** (`isUpStatus` in `src/site-check.js`, used by fetch and browser alike): 2xx, 3xx, 401, 403, 429 and a Cloudflare challenge count as up. Everything else, and any network error, is down.
 - **A site should have one source**: if it is in `MONITOR_NAME_TO_COUNTRY_CODE` in `uptimerobot-sync.js`, its hostname should be in `UPTIMEROBOT_ONLY_HOSTS`, otherwise the two jobs overwrite each other's results
 - **When adding a site to UptimeRobot-only**: also add its hostname to `UPTIMEROBOT_ONLY_HOSTS` in `checker.js` — prevents fetch checker from overwriting UptimeRobot results at :00

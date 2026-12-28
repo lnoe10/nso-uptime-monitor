@@ -149,10 +149,9 @@ describe('checkSite', () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining('Retrying'));
   });
 
-  test('uses a browser-like user agent', () => {
+  test("uses the monitor's own user agent, with contact details", () => {
     const { config } = require('../src/site-check');
-    expect(config.userAgent).toMatch(/^Mozilla\/5\.0 .*Chrome\//);
-    expect(config.userAgent).not.toMatch(/bot|monitor/i);
+    expect(config.userAgent).toMatch(/^NSO-Uptime-Monitor\/1\.0 \(https:\/\/opendatawatch\.com; /);
   });
 });
 

@@ -15,10 +15,12 @@ const config = {
   // Extra attempts after a transient failure (network error, timeout, 5xx)
   maxRetries: parseInt(process.env.MAX_RETRIES) || 1,
   retryDelay: parseInt(process.env.RETRY_DELAY) || 5000,
-  // A normal browser user agent: many firewalls block anything that looks
-  // like a bot. The trailing URL lets a site's admin find who is checking.
+  // An honest user agent. Dry runs from GitHub (Dec 2026) found no site
+  // that a Chrome user agent reached and this one did not, while Seychelles
+  // and Sierra Leone closed the connection on a Chrome user agent. The
+  // browser fallback uses it too.
   userAgent: process.env.USER_AGENT ||
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 (+https://opendatawatch.com)',
+    'NSO-Uptime-Monitor/1.0 (https://opendatawatch.com; contact@opendatawatch.com)',
 };
 
 const REQUEST_HEADERS = {
